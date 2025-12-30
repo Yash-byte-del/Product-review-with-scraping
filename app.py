@@ -51,9 +51,9 @@ with st.sidebar:
     st.header("📊 Analysis Settings")
     
     use_real_scraping = st.checkbox(
-        "Use Real Amazon Scraping",
+        "Use Real Amazon Scraping (Experimental)",
         value=False,
-        help="Enable to scrape real Amazon reviews (requires proper headers)"
+        help="⚠️ May be blocked by Amazon. Use Demo Mode to see full functionality."
     )
     
     use_bert_model = st.checkbox(
@@ -107,70 +107,117 @@ def load_bert_model():
         return None, None
 
 def scrape_amazon_reviews(product_url, max_reviews=10):
-    """Scrape reviews from Amazon product page"""
+    """Scrape reviews from Amazon product page with enhanced anti-detection"""
     try:
         # Extract ASIN from URL
         asin_match = re.search(r'/dp/([A-Z0-9]{10})', product_url)
+        if not asin_match:
+            asin_match = re.search(r'/product/([A-Z0-9]{10})', product_url)
         if not asin_match:
             return None, "Invalid Amazon URL. Could not extract ASIN."
         
         asin = asin_match.group(1)
         
-        # Construct review page URL
-        review_url = f"https://www.amazon.com/product-reviews/{asin}"
+        # Try multiple review page formats
+        review_urls = [
+            f"https://www.amazon.com/product-reviews/{asin}/ref=cm_cr_dp_d_show_all_btm?ie=UTF8&reviewerType=all_reviews",
+            f"https://www.amazon.com/product-reviews/{asin}",
+            f"https://www.amazon.in/product-reviews/{asin}"
+        ]
         
-        # Headers to mimic browser request
+        # Enhanced headers to better mimic a real browser
         headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1',
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'none',
+            'Cache-Control': 'max-age=0',
+            'DNT': '1'
         }
         
-        response = requests.get(review_url, headers=headers, timeout=10)
-        
-        if response.status_code != 200:
-            return None, f"Failed to fetch reviews. Status code: {response.status_code}"
-        
-        soup = BeautifulSoup(response.content, 'html.parser')
-        
+        session = requests.Session()
         reviews = []
-        review_divs = soup.find_all('div', {'data-hook': 'review'})[:max_reviews]
         
-        for review_div in review_divs:
+        for review_url in review_urls:
             try:
-                # Extract rating
-                rating_elem = review_div.find('i', {'data-hook': 'review-star-rating'})
-                if rating_elem:
-                    rating_text = rating_elem.get_text()
-                    rating = float(rating_text.split()[0])
-                else:
-                    rating = 3.0
+                time.sleep(1)  # Delay to avoid rate limiting
+                response = session.get(review_url, headers=headers, timeout=15)
                 
-                # Extract review text
-                text_elem = review_div.find('span', {'data-hook': 'review-body'})
-                text = text_elem.get_text().strip() if text_elem else ""
-                
-                # Check if verified purchase
-                verified = review_div.find('span', {'data-hook': 'avp-badge'}) is not None
-                
-                if text:
-                    reviews.append({
-                        'rating': int(rating),
-                        'text': text,
-                        'verified': verified
-                    })
+                if response.status_code == 200:
+                    soup = BeautifulSoup(response.content, 'html.parser')
+                    
+                    # Try multiple selectors for reviews
+                    review_divs = soup.find_all('div', {'data-hook': 'review'})
+                    
+                    if not review_divs:
+                        # Alternative selector
+                        review_divs = soup.find_all('div', {'class': 'a-section review aok-relative'})
+                    
+                    for review_div in review_divs[:max_reviews]:
+                        try:
+                            # Extract rating - multiple methods
+                            rating = 3.0
+                            rating_elem = review_div.find('i', {'data-hook': 'review-star-rating'})
+                            if not rating_elem:
+                                rating_elem = review_div.find('i', class_=re.compile('a-star'))
+                            
+                            if rating_elem:
+                                rating_text = rating_elem.get_text() if rating_elem.get_text() else rating_elem.get('class', [''])[0]
+                                rating_match = re.search(r'(\d+\.?\d*)', str(rating_text))
+                                if rating_match:
+                                    rating = float(rating_match.group(1))
+                            
+                            # Extract review text - multiple methods
+                            text = ""
+                            text_elem = review_div.find('span', {'data-hook': 'review-body'})
+                            if not text_elem:
+                                text_elem = review_div.find('div', {'data-hook': 'review-collapsed'})
+                            if not text_elem:
+                                text_elem = review_div.find('span', class_=re.compile('review-text'))
+                            
+                            if text_elem:
+                                text = text_elem.get_text().strip()
+                                # Clean up text
+                                text = re.sub(r'\s+', ' ', text)
+                                text = text.replace('Read more', '').strip()
+                            
+                            # Check if verified purchase
+                            verified = review_div.find('span', {'data-hook': 'avp-badge'}) is not None
+                            if not verified:
+                                verified = 'Verified Purchase' in review_div.get_text()
+                            
+                            if text and len(text) > 10:
+                                reviews.append({
+                                    'rating': int(rating),
+                                    'text': text,
+                                    'verified': verified
+                                })
+                                
+                                if len(reviews) >= max_reviews:
+                                    break
+                        except Exception as e:
+                            continue
+                    
+                    if reviews:
+                        return reviews, None
+                        
             except Exception as e:
                 continue
         
         if not reviews:
-            return None, "No reviews found. Amazon may have blocked the request."
+            return None, "Unable to scrape reviews. Amazon has blocked the request or the product has no reviews. Try using Demo Mode instead."
         
         return reviews, None
         
     except requests.Timeout:
-        return None, "Request timed out. Please try again."
+        return None, "Request timed out. Amazon may be blocking automated requests."
     except Exception as e:
-        return None, f"Error scraping reviews: {str(e)}"
+        return None, f"Scraping failed: {str(e)}. Please use Demo Mode to see the app functionality."
 
 def analyze_sentiment_bert(text, tokenizer, model):
     """Analyze sentiment using BERT model"""
