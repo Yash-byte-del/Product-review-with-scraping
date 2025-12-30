@@ -14,6 +14,19 @@ from transformers import AutoTokenizer, AutoModelForSequenceClassification
 import warnings
 warnings.filterwarnings('ignore')
 
+# Selenium imports
+try:
+    from selenium import webdriver
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.chrome.service import Service
+    from webdriver_manager.chrome import ChromeDriverManager
+    SELENIUM_AVAILABLE = True
+except ImportError:
+    SELENIUM_AVAILABLE = False
+
 # Page configuration
 st.set_page_config(
     page_title="Amazon Review Classifier",
@@ -50,10 +63,10 @@ st.markdown("---")
 with st.sidebar:
     st.header("📊 Analysis Settings")
     
-    use_real_scraping = st.checkbox(
-        "Use Real Amazon Scraping (Experimental)",
-        value=False,
-        help="⚠️ May be blocked by Amazon. Use Demo Mode to see full functionality."
+    scraping_method = st.radio(
+        "Scraping Method",
+        options=["Demo Mode", "Selenium (Advanced)", "Simple Scraper"],
+        help="Selenium is more reliable but slower. Simple scraper may be blocked."
     )
     
     use_bert_model = st.checkbox(
@@ -79,6 +92,10 @@ with st.sidebar:
         step=5
     )
     
+    if scraping_method == "Selenium (Advanced)" and not SELENIUM_AVAILABLE:
+        st.warning("⚠️ Selenium not installed. Using Demo Mode.")
+        scraping_method = "Demo Mode"
+    
     st.markdown("---")
     st.markdown("### ℹ️ About")
     st.info(
@@ -88,7 +105,7 @@ with st.sidebar:
     
     st.markdown("### 🔧 Features")
     st.markdown("""
-    - ✅ Real Amazon scraping
+    - ✅ Selenium scraping
     - 🤖 BERT sentiment analysis
     - 🔍 ML-based fake detection
     - 📊 Visual analytics
@@ -106,7 +123,106 @@ def load_bert_model():
         st.error(f"Error loading BERT model: {e}")
         return None, None
 
-def scrape_amazon_reviews(product_url, max_reviews=10):
+def scrape_amazon_reviews_selenium(product_url, max_reviews=10):
+    """Scrape reviews using Selenium for better reliability"""
+    try:
+        # Extract ASIN from URL
+        asin_match = re.search(r'/dp/([A-Z0-9]{10})', product_url)
+        if not asin_match:
+            asin_match = re.search(r'/product/([A-Z0-9]{10})', product_url)
+        if not asin_match:
+            return None, "Invalid Amazon URL. Could not extract ASIN."
+        
+        asin = asin_match.group(1)
+        review_url = f"https://www.amazon.com/product-reviews/{asin}/ref=cm_cr_dp_d_show_all_btm?ie=UTF8&reviewerType=all_reviews"
+        
+        # Setup Chrome options
+        chrome_options = Options()
+        chrome_options.add_argument('--headless')  # Run in background
+        chrome_options.add_argument('--no-sandbox')
+        chrome_options.add_argument('--disable-dev-shm-usage')
+        chrome_options.add_argument('--disable-gpu')
+        chrome_options.add_argument('--disable-blink-features=AutomationControlled')
+        chrome_options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+        chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        chrome_options.add_experimental_option('useAutomationExtension', False)
+        
+        # Initialize driver
+        service = Service(ChromeDriverManager().install())
+        driver = webdriver.Chrome(service=service, options=chrome_options)
+        
+        # Execute CDP commands to avoid detection
+        driver.execute_cdp_cmd('Network.setUserAgentOverride', {
+            "userAgent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        })
+        driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        
+        try:
+            driver.get(review_url)
+            
+            # Wait for reviews to load
+            wait = WebDriverWait(driver, 15)
+            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "div[data-hook='review']")))
+            
+            # Scroll to load more reviews
+            for _ in range(3):
+                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                time.sleep(1)
+            
+            # Parse with BeautifulSoup
+            soup = BeautifulSoup(driver.page_source, 'html.parser')
+            review_divs = soup.find_all('div', {'data-hook': 'review'})[:max_reviews]
+            
+            reviews = []
+            
+            for review_div in review_divs:
+                try:
+                    # Extract rating
+                    rating = 3.0
+                    rating_elem = review_div.find('i', {'data-hook': 'review-star-rating'})
+                    if rating_elem:
+                        rating_text = rating_elem.get_text()
+                        rating_match = re.search(r'(\d+\.?\d*)', rating_text)
+                        if rating_match:
+                            rating = float(rating_match.group(1))
+                    
+                    # Extract review text
+                    text = ""
+                    text_elem = review_div.find('span', {'data-hook': 'review-body'})
+                    if text_elem:
+                        text = text_elem.get_text().strip()
+                        text = re.sub(r'\s+', ' ', text)
+                        text = text.replace('Read more', '').strip()
+                    
+                    # Check if verified purchase
+                    verified = review_div.find('span', {'data-hook': 'avp-badge'}) is not None
+                    
+                    if text and len(text) > 10:
+                        reviews.append({
+                            'rating': int(rating),
+                            'text': text,
+                            'verified': verified
+                        })
+                        
+                        if len(reviews) >= max_reviews:
+                            break
+                            
+                except Exception as e:
+                    continue
+            
+            driver.quit()
+            
+            if not reviews:
+                return None, "No reviews found. The product may have no reviews or Amazon blocked the request."
+            
+            return reviews, None
+            
+        except Exception as e:
+            driver.quit()
+            return None, f"Failed to load reviews: {str(e)}"
+            
+    except Exception as e:
+        return None, f"Selenium scraping failed: {str(e)}. Try Demo Mode instead."
     """Scrape reviews from Amazon product page with enhanced anti-detection"""
     try:
         # Extract ASIN from URL
@@ -366,14 +482,24 @@ if analyze_button:
                     use_bert_model = False
         
         # Scrape or generate reviews
-        if use_real_scraping:
-            status_text.text("🌐 Scraping Amazon reviews...")
+        if scraping_method == "Selenium (Advanced)":
+            status_text.text("🌐 Scraping Amazon with Selenium (this may take 30-60 seconds)...")
             progress_bar.progress(20)
-            reviews, error = scrape_amazon_reviews(product_url, int(min_reviews))
+            reviews, error = scrape_amazon_reviews_selenium(product_url, int(min_reviews))
             
             if error:
                 st.error(f"❌ {error}")
-                st.info("💡 Tip: Try disabling 'Use Real Amazon Scraping' to see a demo with mock data.")
+                st.info("💡 Tip: Try 'Demo Mode' to see the app functionality or 'Simple Scraper' for faster results.")
+                st.stop()
+                
+        elif scraping_method == "Simple Scraper":
+            status_text.text("🌐 Scraping Amazon reviews...")
+            progress_bar.progress(20)
+            reviews, error = scrape_amazon_reviews_simple(product_url, int(min_reviews))
+            
+            if error:
+                st.error(f"❌ {error}")
+                st.info("💡 Tip: Try 'Selenium (Advanced)' for better reliability or 'Demo Mode' to see the app functionality.")
                 st.stop()
         else:
             status_text.text("📥 Loading demo reviews...")
@@ -573,7 +699,7 @@ if analyze_button:
         **🔬 Analysis Technology Used:**
         - Sentiment Analysis: {"BERT (DistilBERT)" if use_bert_model else "Rule-based NLP"}
         - Fake Detection: Advanced ML with 7+ features
-        - Data Source: {"Real Amazon Scraping" if use_real_scraping else "Demo Data"}
+        - Data Source: {scraping_method}
         """
         st.info(tech_info)
 
